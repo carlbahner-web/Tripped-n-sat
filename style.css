@@ -113,6 +113,18 @@ body {
   }
 }
 
+/* Says which loop failed to load, on every device. Empty (and so invisible)
+   while all four are fine. */
+.loop-status {
+  margin: 10px 0 0;
+  font-size: 0.8rem;
+  color: var(--gold);
+}
+
+.loop-status:empty {
+  display: none;
+}
+
 #start-overlay {
   position: fixed;
   inset: 0;

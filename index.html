@@ -16,19 +16,20 @@
   <source src="media/bg-loop.mp4" type="video/mp4">
 </video>
 
-<div id="start-overlay">
+<div id="start-overlay" role="dialog" aria-modal="true" aria-label="Start session">
   <button id="start-btn">[ Start Session ]</button>
   <p>The band sits idle until you bring someone in. Tap a player to add their part, tap again to drop it — the loop never restarts, so any combination stays locked together.</p>
   <p class="silent-note">Heads up: if you can’t hear anything, check your ringer&nbsp;/ silent switch.</p>
 </div>
 
-<header class="brand">
+<header class="brand" inert>
   <h1>Tripped N Sat</h1>
   <p class="brand-sub">Runaway</p>
   <p class="brand-hint">Don’t hear anything? Make sure your device is not in silent mode.</p>
+  <p class="loop-status" id="loop-status" role="status" aria-live="polite"></p>
 </header>
 
-<main class="stage">
+<main class="stage" inert>
   <div class="video-row">
     <div class="channel" data-channel="drums">
       <div class="fader">
