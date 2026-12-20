@@ -9,6 +9,8 @@ const videoRow = document.querySelector(".video-row");
 const bgLoop = document.querySelector(".bg-loop");
 const startOverlay = document.getElementById("start-overlay");
 const startBtn = document.getElementById("start-btn");
+const pageBehind = Array.from(document.querySelectorAll(".brand, .stage"));
+startBtn.focus();
 
 const active = [false, false, false, false];
 // Each channel's own level, independent of whether it is currently in the
@@ -82,9 +84,71 @@ function loadAudioBytes(src) {
 // Decoding doesn't require a user gesture (only starting playback does), so
 // kick it off immediately at load time — by the time a channel is brought in
 // the buffers are already decoded and the song can start with no delay.
-const bufferPromises = audios.map((a) =>
-  loadAudioBytes(a.currentSrc || a.src).then((buf) => audioCtx.decodeAudioData(buf))
-);
+//
+// Each loop loads on its own. One that fails settles to null instead of
+// rejecting, so the others still play; the failed one says so and is tried
+// again (see loadLoop below).
+const loopNames = ["drums", "guitars", "bass", "synths"];
+const loopStatus = document.getElementById("loop-status");
+const loopFailed = [false, false, false, false];
+const loopTries = [0, 0, 0, 0];
+const loopStarted = [false, false, false, false];
+const MAX_LOOP_TRIES = 3;
+const LOOP_RETRY_MS = 2000;
+// How long the first press waits for the slower loops before starting with
+// the ones that are in. A loop that arrives later joins at the next turn of
+// the loop, so it is still locked to the others.
+const LOOP_WAIT_MS = 1500;
+
+const loopBuffers = [null, null, null, null];
+
+function describeLoops() {
+  loopStatus.textContent = loopNames
+    .map((name, i) => {
+      if (!loopFailed[i]) return "";
+      return loopTries[i] < MAX_LOOP_TRIES
+        ? `The ${name} loop didn't load. Trying again.`
+        : `The ${name} loop didn't load. Tap the ${name} tile to try again.`;
+    })
+    .filter(Boolean)
+    .join(" ");
+}
+
+function loadLoop(i) {
+  const a = audios[i];
+  loopTries[i] += 1;
+  const attempt = loadAudioBytes(a.currentSrc || a.src)
+    .then((res) => audioCtx.decodeAudioData(res))
+    .then((buffer) => {
+      loopBuffers[i] = buffer;
+      loopFailed[i] = false;
+      describeLoops();
+      joinLoop(i, buffer);
+      if (!loopsRunning && active.some(Boolean)) beginLoops();
+      return buffer;
+    })
+    .catch((err) => {
+      console.error(`The ${loopNames[i]} loop didn't load`, err);
+      loopFailed[i] = true;
+      describeLoops();
+      if (loopTries[i] < MAX_LOOP_TRIES) setTimeout(() => loadLoop(i), LOOP_RETRY_MS);
+      return null;
+    });
+  bufferPromises[i] = attempt;
+  return attempt;
+}
+
+// Pressing the tile of a loop that gave up starts it loading again.
+function retryLoop(i) {
+  if (loopFailed[i] && loopTries[i] >= MAX_LOOP_TRIES) {
+    loopTries[i] = 0;
+    loopFailed[i] = false;
+    loadLoop(i);
+  }
+}
+
+const bufferPromises = [];
+audios.forEach((_, i) => loadLoop(i));
 
 const ambientBufferPromise = ambientAudio
   ? loadAudioBytes(ambientAudio.currentSrc || ambientAudio.src).then((buf) => audioCtx.decodeAudioData(buf))
@@ -116,7 +180,7 @@ const GLOW_SHAPE = [
   { attackMs: 8, releaseMs: 260 }, // 3 synths
 ];
 
-let envelopes = [];
+let envelopes = [null, null, null, null];
 
 function averageChannels(buffer) {
   if (buffer.numberOfChannels === 1) return buffer.getChannelData(0);
@@ -253,24 +317,35 @@ async function beginLoops() {
 
   try {
     await audioCtx.resume();
-    const buffers = await Promise.all(bufferPromises);
 
-    // Every loop is scheduled to begin at the exact same audio-clock
+    // Wait for the loops, but not for the slowest or a failed one: take the
+    // first that is in, then give the rest a short moment, and start with
+    // whatever has loaded. Anything later joins in joinLoop().
+    const firstIn = await Promise.any(
+      bufferPromises.map((p) => p.then((buf) => buf || Promise.reject(new Error("not loaded"))))
+    ).catch(() => null);
+    if (!firstIn) {
+      // None is in yet; loadLoop keeps trying, and the next tile press starts again.
+      loopsRunning = false;
+      return;
+    }
+    await Promise.race([
+      Promise.all(bufferPromises),
+      new Promise((resolve) => setTimeout(resolve, LOOP_WAIT_MS)),
+    ]);
+    const buffers = loopBuffers.slice();
+
+    // Every loop that is in is scheduled to begin at the exact same audio-clock
     // instant. Web Audio scheduling is sample-accurate, and each loop's end
-    // point is defined against that same clock, so all four stay
+    // point is defined against that same clock, so all of them stay
     // phase-locked forever — no periodic re-sync needed, unlike
     // HTMLMediaElement playback/looping, which gives no such guarantee.
     const startAt = audioCtx.currentTime + START_LOOKAHEAD;
     loopStartedAt = startAt;
-    loopDuration = buffers[0].duration;
+    loopDuration = firstIn.duration;
 
     buffers.forEach((buffer, i) => {
-      const source = audioCtx.createBufferSource();
-      source.buffer = buffer;
-      source.loop = true;
-      source.loopEnd = buffer.duration;
-      source.connect(gains[i]);
-      source.start(startAt);
+      if (buffer) startLoop(i, buffer, startAt);
     });
 
     // Video has no equivalent "start at this exact future instant" API, so
@@ -279,7 +354,7 @@ async function beginLoops() {
     // lookahead, leaving video visibly ahead of the beat. setTimeout's delay
     // counts from the moment it's called, so this line has to run right
     // after scheduling with nothing synchronous between them — envelope
-    // computation below waits until after, precisely to avoid delaying it.
+    // computation waits until after, precisely to avoid delaying it.
     // The performance takes have been rolling invisibly since Start, so
     // normally this is just a seek back to their first frame — they restart
     // from the top alongside the audio. reanchorTakes() also re-calls
@@ -299,12 +374,36 @@ async function beginLoops() {
     // scheduled for a fixed future instant regardless of when this runs, and
     // the setTimeout just above is already registered.
     if (!REDUCE_MOTION) {
-      envelopes = buffers.map((buffer, i) => computeEnvelope(buffer, GLOW_SHAPE[i]));
+      buffers.forEach((buffer, i) => {
+        if (buffer) envelopes[i] = computeEnvelope(buffer, GLOW_SHAPE[i]);
+      });
     }
   } catch (err) {
     loopsRunning = false;
     console.error("Failed to start the loops", err);
   }
+}
+
+function startLoop(i, buffer, when) {
+  if (loopStarted[i]) return;
+  loopStarted[i] = true;
+  const source = audioCtx.createBufferSource();
+  source.buffer = buffer;
+  source.loop = true;
+  source.loopEnd = buffer.duration;
+  source.connect(gains[i]);
+  source.start(when);
+}
+
+// A loop that arrives after the song has started (it was slow, or it failed
+// and the retry worked) joins at the next turn of the loop, so it lands on
+// the downbeat with the others.
+function joinLoop(i, buffer) {
+  if (!loopsRunning || loopStarted[i] || !loopDuration) return;
+  const elapsed = Math.max(0, audioCtx.currentTime - loopStartedAt);
+  const turns = Math.ceil((elapsed + START_LOOKAHEAD) / loopDuration);
+  startLoop(i, buffer, loopStartedAt + turns * loopDuration);
+  if (!REDUCE_MOTION) envelopes[i] = computeEnvelope(buffer, GLOW_SHAPE[i]);
 }
 
 // The takes don't carry the browser's native `loop` attribute (see the
@@ -380,6 +479,9 @@ async function startSession() {
       v.play().catch(() => {});
     });
     startOverlay.classList.add("hidden");
+    // The page behind the start card was kept out of reach (see index.html);
+    // hand it over now that the card is gone.
+    pageBehind.forEach((el) => el.removeAttribute("inert"));
 
     // Not awaited: the room tone isn't on the critical path the way the
     // four channels are, so it starts whenever its own decode finishes
@@ -431,7 +533,10 @@ screens.forEach((screen) => {
       take.pause();
     }
 
-    if (next) beginLoops();
+    if (next) {
+      retryLoop(index);
+      beginLoops();
+    }
     setTileState(index, next);
   });
 });
